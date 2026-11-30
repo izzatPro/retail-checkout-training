@@ -140,6 +140,7 @@ func (r *SaleRepository) Create(_ context.Context, sale *domain.Sale) error {
 	}
 	stored := cloneSale(*sale)
 	stored.Payment = nil
+	stored.Payments = nil
 	r.s.sales[sale.ID] = stored
 	return nil
 }
@@ -192,9 +193,9 @@ func NewPaymentRepository(s *Storage) *PaymentRepository { return &PaymentReposi
 func (r *PaymentRepository) Create(_ context.Context, p *domain.Payment) error {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
-	// Повторяет ограничение БД payments_sale_id_uniq.
+	// Повторяет ограничение БД payments_sale_id_part_no_uniq.
 	for _, existing := range r.s.payments {
-		if existing.SaleID == p.SaleID {
+		if existing.SaleID == p.SaleID && existing.PartNo == p.PartNo {
 			return domain.ErrSaleAlreadyPaid
 		}
 	}
@@ -203,13 +204,47 @@ func (r *PaymentRepository) Create(_ context.Context, p *domain.Payment) error {
 	return nil
 }
 
-func (r *PaymentRepository) GetBySaleID(_ context.Context, saleID string) (*domain.Payment, error) {
+func (r *PaymentRepository) ListBySaleID(_ context.Context, saleID string) ([]domain.Payment, error) {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
+	out := make([]domain.Payment, 0)
 	for _, p := range r.s.payments {
 		if p.SaleID == saleID {
-			return &p, nil
+			out = append(out, p)
 		}
 	}
-	return nil, nil
+	slices.SortFunc(out, func(a, b domain.Payment) int {
+		return cmp.Or(cmp.Compare(a.PartNo, b.PartNo), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+
+// --- idempotency keys ---
+
+type IdempotencyRepository struct{ s *Storage }
+
+func NewIdempotencyRepository(s *Storage) *IdempotencyRepository { return &IdempotencyRepository{s: s} }
+
+func (r *IdempotencyRepository) Get(_ context.Context, key string) (*domain.IdempotencyRecord, error) {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	rec, ok := r.s.idempotency[key]
+	if !ok {
+		return nil, nil
+	}
+	rec.RequestHash = slices.Clone(rec.RequestHash)
+	return &rec, nil
+}
+
+func (r *IdempotencyRepository) Create(_ context.Context, rec *domain.IdempotencyRecord) error {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	// Повторяет ограничение БД payment_idempotency_keys_pkey.
+	if _, exists := r.s.idempotency[rec.Key]; exists {
+		return domain.ErrIdempotencyKeyConflict
+	}
+	stored := *rec
+	stored.RequestHash = slices.Clone(rec.RequestHash)
+	r.s.idempotency[rec.Key] = stored
+	return nil
 }

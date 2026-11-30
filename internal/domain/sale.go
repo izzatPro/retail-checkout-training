@@ -28,6 +28,10 @@ type Sale struct {
 	DiscountUZS int64 // скидка на чек
 	TotalUZS    int64 // к оплате: SubtotalUZS - DiscountUZS
 	VATUZS      int64 // НДС, включённый в TotalUZS (справочно, для чека)
+	// Payments — все части оплаты в порядке PartNo; пусто, пока продажа не оплачена.
+	Payments []Payment
+	// Payment — Deprecated: оставлено для обратной совместимости API.
+	// Заполнено, только если продажа оплачена ровно одной частью; иначе nil.
 	Payment     *Payment
 	CreatedAt   time.Time
 	PaidAt      *time.Time

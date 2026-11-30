@@ -35,6 +35,7 @@ var errorMapping = []struct {
 	{domain.ErrInsufficientStock, http.StatusConflict, "insufficient_stock"},
 	{domain.ErrSaleAlreadyPaid, http.StatusConflict, "sale_already_paid"},
 	{domain.ErrSaleCancelled, http.StatusConflict, "sale_cancelled"},
+	{domain.ErrIdempotencyKeyConflict, http.StatusConflict, "idempotency_key_conflict"},
 }
 
 func (h *handler) writeError(w http.ResponseWriter, r *http.Request, err error) {

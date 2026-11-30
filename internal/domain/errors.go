@@ -18,6 +18,9 @@ var (
 	ErrSaleCancelled         = errors.New("sale is cancelled")
 	ErrPaymentAmountMismatch = errors.New("payment amount does not match sale total")
 	ErrInsufficientStock     = errors.New("insufficient stock")
+	// ErrIdempotencyKeyConflict — ключ идемпотентности уже использован
+	// для другой продажи или с другим телом запроса.
+	ErrIdempotencyKeyConflict = errors.New("idempotency key conflict")
 )
 
 // ValidationError описывает некорректные входные данные.

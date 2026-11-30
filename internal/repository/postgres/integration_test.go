@@ -44,7 +44,7 @@ func setup(t *testing.T) env {
 	}
 
 	_, err = pool.Exec(ctx, `
-		TRUNCATE payments, sale_items, sales, stock, products, stores RESTART IDENTITY CASCADE;
+		TRUNCATE payment_idempotency_keys, payments, sale_items, sales, stock, products, stores RESTART IDENTITY CASCADE;
 		INSERT INTO stores (id, code, name, city, is_active) VALUES
 			(1, 'TAS-CHL-01', 'Чиланзар', 'Ташкент', TRUE),
 			(2, 'TAS-YUN-01', 'Юнусабад', 'Ташкент', TRUE);
@@ -58,16 +58,28 @@ func setup(t *testing.T) env {
 		t.Fatalf("prepare fixtures: %v", err)
 	}
 
-	db := postgres.NewDB(pool)
-	sales := service.NewSaleService(service.SaleDeps{
-		Tx:       db,
-		Stores:   postgres.NewStoreRepository(db),
-		Products: postgres.NewProductRepository(db),
-		Stock:    postgres.NewStockRepository(db),
-		Sales:    postgres.NewSaleRepository(db),
-		Payments: postgres.NewPaymentRepository(db),
-	})
-	return env{pool: pool, sales: sales}
+	e := env{pool: pool}
+	e.sales = e.newSaleService(nil)
+	return e
+}
+
+// newSaleService собирает SaleService на реальных postgres-репозиториях;
+// wrap (если задан) может подменить зависимости, например декораторами с ошибками.
+func (e env) newSaleService(wrap func(*service.SaleDeps)) *service.SaleService {
+	db := postgres.NewDB(e.pool)
+	deps := service.SaleDeps{
+		Tx:          db,
+		Stores:      postgres.NewStoreRepository(db),
+		Products:    postgres.NewProductRepository(db),
+		Stock:       postgres.NewStockRepository(db),
+		Sales:       postgres.NewSaleRepository(db),
+		Payments:    postgres.NewPaymentRepository(db),
+		Idempotency: postgres.NewIdempotencyRepository(db),
+	}
+	if wrap != nil {
+		wrap(&deps)
+	}
+	return service.NewSaleService(deps)
 }
 
 func (e env) stock(t *testing.T, storeID, productID int64) int {

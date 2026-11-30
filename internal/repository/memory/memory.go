@@ -33,16 +33,19 @@ type Storage struct {
 	stock    map[stockKey]int
 	sales    map[string]domain.Sale
 	payments map[string]domain.Payment
-	itemSeq  int64
+	// idempotency — ключи идемпотентности оплат (payment_idempotency_keys).
+	idempotency map[string]domain.IdempotencyRecord
+	itemSeq     int64
 }
 
 func NewStorage() *Storage {
 	return &Storage{
-		stores:   make(map[int64]domain.Store),
-		products: make(map[int64]domain.Product),
-		stock:    make(map[stockKey]int),
-		sales:    make(map[string]domain.Sale),
-		payments: make(map[string]domain.Payment),
+		stores:      make(map[int64]domain.Store),
+		products:    make(map[int64]domain.Product),
+		stock:       make(map[stockKey]int),
+		sales:       make(map[string]domain.Sale),
+		payments:    make(map[string]domain.Payment),
+		idempotency: make(map[string]domain.IdempotencyRecord),
 	}
 }
 
@@ -85,27 +88,37 @@ func (s *Storage) PaymentsOf(saleID string) []domain.Payment {
 	return out
 }
 
+// HasIdempotencyKey сообщает, сохранён ли ключ идемпотентности (для проверок в тестах).
+func (s *Storage) HasIdempotencyKey(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.idempotency[key]
+	return ok
+}
+
 // --- транзакции ---
 
 type snapshot struct {
-	stores   map[int64]domain.Store
-	products map[int64]domain.Product
-	stock    map[stockKey]int
-	sales    map[string]domain.Sale
-	payments map[string]domain.Payment
-	itemSeq  int64
+	stores      map[int64]domain.Store
+	products    map[int64]domain.Product
+	stock       map[stockKey]int
+	sales       map[string]domain.Sale
+	payments    map[string]domain.Payment
+	idempotency map[string]domain.IdempotencyRecord
+	itemSeq     int64
 }
 
 // WithinTx выполняет fn и при ошибке восстанавливает состояние хранилища.
 func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	s.mu.Lock()
 	snap := snapshot{
-		stores:   maps.Clone(s.stores),
-		products: maps.Clone(s.products),
-		stock:    maps.Clone(s.stock),
-		sales:    maps.Clone(s.sales),
-		payments: maps.Clone(s.payments),
-		itemSeq:  s.itemSeq,
+		stores:      maps.Clone(s.stores),
+		products:    maps.Clone(s.products),
+		stock:       maps.Clone(s.stock),
+		sales:       maps.Clone(s.sales),
+		payments:    maps.Clone(s.payments),
+		idempotency: maps.Clone(s.idempotency),
+		itemSeq:     s.itemSeq,
 	}
 	s.mu.Unlock()
 
@@ -113,6 +126,7 @@ func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) err
 		s.mu.Lock()
 		s.stores, s.products, s.stock = snap.stores, snap.products, snap.stock
 		s.sales, s.payments, s.itemSeq = snap.sales, snap.payments, snap.itemSeq
+		s.idempotency = snap.idempotency
 		s.mu.Unlock()
 		return err
 	}

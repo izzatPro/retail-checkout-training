@@ -142,17 +142,17 @@ type PaymentRepository struct{ db *DB }
 
 func NewPaymentRepository(db *DB) *PaymentRepository { return &PaymentRepository{db: db} }
 
-// constraint из migrations/0002_create_sales.sql
-const paymentsSaleIDUniq = "payments_sale_id_uniq"
+// constraint из migrations/0003_allow_split_payments.sql
+const paymentsSaleIDPartNoUniq = "payments_sale_id_part_no_uniq"
 
 func (r *PaymentRepository) Create(ctx context.Context, p *domain.Payment) error {
 	err := r.db.q(ctx).QueryRow(ctx, `
-		INSERT INTO payments (sale_id, method, amount_uzs, created_at)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO payments (sale_id, part_no, method, amount_uzs, created_at)
+		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id::text`,
-		p.SaleID, string(p.Method), p.AmountUZS, p.CreatedAt,
+		p.SaleID, p.PartNo, string(p.Method), p.AmountUZS, p.CreatedAt,
 	).Scan(&p.ID)
-	if isUniqueViolation(err, paymentsSaleIDUniq) {
+	if isUniqueViolation(err, paymentsSaleIDPartNoUniq) {
 		return domain.ErrSaleAlreadyPaid
 	}
 	if err != nil {
@@ -161,22 +161,31 @@ func (r *PaymentRepository) Create(ctx context.Context, p *domain.Payment) error
 	return nil
 }
 
-func (r *PaymentRepository) GetBySaleID(ctx context.Context, saleID string) (*domain.Payment, error) {
-	var (
-		p      domain.Payment
-		method string
-	)
-	err := r.db.q(ctx).QueryRow(ctx, `
-		SELECT id::text, sale_id::text, method, amount_uzs, created_at
+func (r *PaymentRepository) ListBySaleID(ctx context.Context, saleID string) ([]domain.Payment, error) {
+	rows, err := r.db.q(ctx).Query(ctx, `
+		SELECT id::text, sale_id::text, part_no, method, amount_uzs, created_at
 		FROM payments
-		WHERE sale_id = $1`, saleID,
-	).Scan(&p.ID, &p.SaleID, &method, &p.AmountUZS, &p.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
+		WHERE sale_id = $1
+		ORDER BY part_no, id`, saleID)
 	if err != nil {
-		return nil, fmt.Errorf("get payment for sale %s: %w", saleID, err)
+		return nil, fmt.Errorf("query payments for sale %s: %w", saleID, err)
 	}
-	p.Method = domain.PaymentMethod(method)
-	return &p, nil
+	defer rows.Close()
+
+	out := make([]domain.Payment, 0)
+	for rows.Next() {
+		var (
+			p      domain.Payment
+			method string
+		)
+		if err := rows.Scan(&p.ID, &p.SaleID, &p.PartNo, &method, &p.AmountUZS, &p.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan payment: %w", err)
+		}
+		p.Method = domain.PaymentMethod(method)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read payments for sale %s: %w", saleID, err)
+	}
+	return out, nil
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 
 	"example.com/retail-checkout-service/internal/domain"
@@ -72,6 +73,50 @@ func (h *handler) paySale(w http.ResponseWriter, r *http.Request) {
 		Method:    domain.PaymentMethod(req.Method),
 		AmountUZS: req.AmountUZS,
 	})
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toSaleResponse(sale))
+}
+
+// idempotencyKeyHeader — заголовок ключа идемпотентности для POST .../payments.
+const idempotencyKeyHeader = "Idempotency-Key"
+
+// POST /api/v1/stores/{storeID}/sales/{saleID}/payments
+func (h *handler) payParts(w http.ResponseWriter, r *http.Request) {
+	storeID, saleID, err := saleRef(r)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	var req payPartsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+
+	in := service.PayPartsInput{
+		StoreID:        storeID,
+		SaleID:         saleID,
+		IdempotencyKey: r.Header.Get(idempotencyKeyHeader),
+		Parts:          make([]service.PaymentPartInput, 0, len(req.Payments)),
+	}
+	// Здесь проверяется только формат элементов; количество частей,
+	// способы и суммы проверяет сервис (тело ограничено maxBodyBytes).
+	for i, raw := range req.Payments {
+		var part payPartRequest
+		if err := decodeJSONElement(raw, &part, fmt.Sprintf("payments[%d]", i)); err != nil {
+			h.writeError(w, r, err)
+			return
+		}
+		in.Parts = append(in.Parts, service.PaymentPartInput{
+			Method:    domain.PaymentMethod(part.Method),
+			AmountUZS: part.AmountUZS,
+		})
+	}
+
+	sale, err := h.sales.PayParts(r.Context(), in)
 	if err != nil {
 		h.writeError(w, r, err)
 		return

@@ -3,8 +3,10 @@ package httpapi_test
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"example.com/retail-checkout-service/internal/domain"
@@ -238,5 +240,65 @@ func TestRequestIDIsPropagated(t *testing.T) {
 
 	if got := resp.Header.Get("X-Request-ID"); got != "test-req-1" {
 		t.Fatalf("X-Request-ID = %q, want test-req-1", got)
+	}
+}
+
+// TestHealthz фиксирует контракт проверки живости: его использует healthcheck
+// контейнера (docker-compose.yml), поэтому тело и заголовки сверяются точно.
+func TestHealthz(t *testing.T) {
+	srv := newTestServer(t)
+
+	tests := []struct {
+		name            string
+		method          string
+		wantStatus      int
+		wantContentType string // пусто — не проверяем
+		wantBody        string // пусто — не проверяем
+	}{
+		{
+			name:            "GET returns ok",
+			method:          http.MethodGet,
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/json; charset=utf-8",
+			wantBody:        `{"status":"ok"}`,
+		},
+		{
+			name:       "POST is not allowed",
+			method:     http.MethodPost,
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(tt.method, srv.URL+"/healthz", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d (body %q)", resp.StatusCode, tt.wantStatus, body)
+			}
+			if tt.wantContentType != "" {
+				if got := resp.Header.Get("Content-Type"); got != tt.wantContentType {
+					t.Errorf("Content-Type = %q, want %q", got, tt.wantContentType)
+				}
+			}
+			if tt.wantBody != "" {
+				if got := strings.TrimSpace(string(body)); got != tt.wantBody {
+					t.Errorf("body = %q, want %q", got, tt.wantBody)
+				}
+			}
+		})
 	}
 }

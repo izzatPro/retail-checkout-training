@@ -1,0 +1,102 @@
+### Примеры запросов к retail-checkout-service.
+### Формат — VS Code REST Client / JetBrains HTTP Client.
+### Перед запуском: make up && make seed
+
+@baseUrl = http://localhost:8080
+@storeId = 1
+
+### Health check
+GET {{baseUrl}}/healthz
+
+### Список магазинов
+GET {{baseUrl}}/api/v1/stores
+
+### Магазин по id
+GET {{baseUrl}}/api/v1/stores/{{storeId}}
+
+### Каталог товаров (пагинация)
+GET {{baseUrl}}/api/v1/products?limit=20&offset=0
+
+### Товар по id
+GET {{baseUrl}}/api/v1/products/1
+
+### Остатки магазина
+GET {{baseUrl}}/api/v1/stores/{{storeId}}/stock
+
+### Создать продажу: кроссовки + футболка + бейсболка = 850 000 сум
+# @name createSale
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales
+Content-Type: application/json
+
+{
+  "cashier_id": "cashier-07",
+  "items": [
+    { "product_id": 1, "quantity": 1 },
+    { "product_id": 2, "quantity": 1 },
+    { "product_id": 3, "quantity": 1 }
+  ]
+}
+
+### Создать продажу со скидкой на чек
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales
+Content-Type: application/json
+
+{
+  "cashier_id": "cashier-07",
+  "discount_uzs": 50000,
+  "items": [
+    { "product_id": 4, "quantity": 1 },
+    { "product_id": 6, "quantity": 2 }
+  ]
+}
+
+### Получить продажу
+GET {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}
+
+### Оплатить продажу полностью наличными
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}/payment
+Content-Type: application/json
+
+{
+  "method": "cash",
+  "amount_uzs": 850000
+}
+
+### Повторная оплата -> 409 sale_already_paid
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}/payment
+Content-Type: application/json
+
+{
+  "method": "card",
+  "amount_uzs": 850000
+}
+
+### Сумма не совпадает с итогом -> 422 payment_amount_mismatch
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}/payment
+Content-Type: application/json
+
+{
+  "method": "cash",
+  "amount_uzs": 500000
+}
+
+### Отменить неоплаченную продажу
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}/cancel
+
+### Продажа в закрытом магазине -> 422 store_inactive
+POST {{baseUrl}}/api/v1/stores/4/sales
+Content-Type: application/json
+
+{
+  "cashier_id": "cashier-01",
+  "items": [{ "product_id": 1, "quantity": 1 }]
+}
+
+### Нет остатка (зарядки в Юнусабаде нет) -> 409 insufficient_stock
+POST {{baseUrl}}/api/v1/stores/2/sales
+Content-Type: application/json
+
+{
+  "cashier_id": "cashier-03",
+  "items": [{ "product_id": 8, "quantity": 1 }]
+}

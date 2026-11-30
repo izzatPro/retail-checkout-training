@@ -1,0 +1,133 @@
+// Package memory — in-memory реализация репозиториев для unit-тестов
+// сервисного и HTTP-слоя.
+//
+// Ограничения:
+//   - WithinTx реализует откат через снимок состояния, но НЕ изоляцию:
+//     для тестов конкурентного доступа используйте интеграционные тесты
+//     с PostgreSQL (internal/repository/postgres, build tag integration);
+//   - поведение должно повторять контракт интерфейсов из internal/service/ports.go
+//     и ограничения схемы БД (уникальность, проверки остатков).
+package memory
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+
+	"example.com/retail-checkout-service/internal/domain"
+)
+
+type stockKey struct {
+	storeID   int64
+	productID int64
+}
+
+// Storage — общее in-memory хранилище для всех репозиториев.
+type Storage struct {
+	mu       sync.Mutex
+	stores   map[int64]domain.Store
+	products map[int64]domain.Product
+	stock    map[stockKey]int
+	sales    map[string]domain.Sale
+	payments map[string]domain.Payment
+	itemSeq  int64
+}
+
+func NewStorage() *Storage {
+	return &Storage{
+		stores:   make(map[int64]domain.Store),
+		products: make(map[int64]domain.Product),
+		stock:    make(map[stockKey]int),
+		sales:    make(map[string]domain.Sale),
+		payments: make(map[string]domain.Payment),
+	}
+}
+
+// --- тестовые хелперы ---
+
+func (s *Storage) AddStore(st domain.Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stores[st.ID] = st
+}
+
+func (s *Storage) AddProduct(p domain.Product) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.products[p.ID] = p
+}
+
+func (s *Storage) SetStock(storeID, productID int64, qty int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stock[stockKey{storeID, productID}] = qty
+}
+
+func (s *Storage) StockOf(storeID, productID int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stock[stockKey{storeID, productID}]
+}
+
+// PaymentsOf возвращает все оплаты продажи (для проверок в тестах).
+func (s *Storage) PaymentsOf(saleID string) []domain.Payment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []domain.Payment
+	for _, p := range s.payments {
+		if p.SaleID == saleID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// --- транзакции ---
+
+type snapshot struct {
+	stores   map[int64]domain.Store
+	products map[int64]domain.Product
+	stock    map[stockKey]int
+	sales    map[string]domain.Sale
+	payments map[string]domain.Payment
+	itemSeq  int64
+}
+
+// WithinTx выполняет fn и при ошибке восстанавливает состояние хранилища.
+func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	s.mu.Lock()
+	snap := snapshot{
+		stores:   maps.Clone(s.stores),
+		products: maps.Clone(s.products),
+		stock:    maps.Clone(s.stock),
+		sales:    maps.Clone(s.sales),
+		payments: maps.Clone(s.payments),
+		itemSeq:  s.itemSeq,
+	}
+	s.mu.Unlock()
+
+	if err := fn(ctx); err != nil {
+		s.mu.Lock()
+		s.stores, s.products, s.stock = snap.stores, snap.products, snap.stock
+		s.sales, s.payments, s.itemSeq = snap.sales, snap.payments, snap.itemSeq
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant RFC 4122
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func cloneSale(s domain.Sale) domain.Sale {
+	s.Items = slices.Clone(s.Items)
+	return s
+}

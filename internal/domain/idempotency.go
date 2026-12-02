@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"crypto/sha256"
+	"fmt"
+	"time"
+)
 
 // Границы длины ключа идемпотентности (заголовок Idempotency-Key), в символах.
 const (
@@ -19,6 +23,17 @@ type IdempotencyRecord struct {
 	SaleID      string
 	RequestHash []byte // sha256 канонического представления частей оплаты
 	CreatedAt   time.Time
+}
+
+// PaymentRequestHash — отпечаток «того же самого запроса» оплаты для
+// идемпотентности: sha256 канонического представления частей (способ и сумма)
+// в порядке запроса. Форматирование JSON на него не влияет, порядок частей — влияет.
+func PaymentRequestHash(parts []Payment) []byte {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%s:%d\n", p.Method, p.AmountUZS)
+	}
+	return h.Sum(nil)
 }
 
 // Matches сообщает, относится ли запись к тому же самому запросу.

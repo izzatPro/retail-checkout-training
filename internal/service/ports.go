@@ -13,7 +13,9 @@ import (
 
 // Transactor выполняет fn в одной транзакции. Репозитории, вызванные с ctx,
 // который получен внутри fn, работают в этой же транзакции.
-// Если fn возвращает ошибку, все изменения откатываются.
+// Если fn возвращает ошибку или паникует, все изменения откатываются
+// (паника после отката пробрасывается дальше).
+// Вложенный вызов внутри fn переиспользует внешнюю транзакцию.
 type Transactor interface {
 	WithinTx(ctx context.Context, fn func(ctx context.Context) error) error
 }
@@ -48,10 +50,15 @@ type SaleRepository interface {
 	// Продажа другого магазина считается ненайденной: domain.ErrSaleNotFound.
 	GetByID(ctx context.Context, storeID int64, saleID string) (domain.Sale, error)
 	// GetForUpdate — то же, что GetByID, но блокирует продажу до конца транзакции.
-	// Вызывать только внутри Transactor.WithinTx.
+	// Вызывать только внутри Transactor.WithinTx, иначе возвращается ошибка.
 	GetForUpdate(ctx context.Context, storeID int64, saleID string) (domain.Sale, error)
-	MarkPaid(ctx context.Context, saleID string, paidAt time.Time) error
-	MarkCancelled(ctx context.Context, saleID string, cancelledAt time.Time) error
+	// MarkPaid переводит продажу магазина из pending в paid.
+	// Ошибки: domain.ErrSaleNotFound — продажи нет в этом магазине;
+	// domain.ErrSaleAlreadyPaid / domain.ErrSaleCancelled — продажа уже не pending.
+	MarkPaid(ctx context.Context, storeID int64, saleID string, paidAt time.Time) error
+	// MarkCancelled переводит продажу магазина из pending в cancelled.
+	// Ошибки — как у MarkPaid.
+	MarkCancelled(ctx context.Context, storeID int64, saleID string, cancelledAt time.Time) error
 }
 
 type PaymentRepository interface {
@@ -59,9 +66,10 @@ type PaymentRepository interface {
 	// Если у продажи уже есть часть с тем же payment.PartNo, возвращает
 	// domain.ErrSaleAlreadyPaid (ограничение payments_sale_id_part_no_uniq).
 	Create(ctx context.Context, payment *domain.Payment) error
-	// ListBySaleID возвращает все части оплаты продажи в порядке PartNo.
-	// Если оплат нет, возвращает пустой слайс (не nil).
-	ListBySaleID(ctx context.Context, saleID string) ([]domain.Payment, error)
+	// ListBySaleID возвращает все части оплаты продажи магазина в порядке PartNo.
+	// Если оплат нет (или продажа принадлежит другому магазину), возвращает
+	// пустой слайс (не nil).
+	ListBySaleID(ctx context.Context, storeID int64, saleID string) ([]domain.Payment, error)
 }
 
 type IdempotencyRepository interface {

@@ -39,7 +39,10 @@ func (r *StoreRepository) List(ctx context.Context) ([]domain.Store, error) {
 		}
 		stores = append(stores, s)
 	}
-	return stores, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read stores: %w", err)
+	}
+	return stores, nil
 }
 
 func (r *StoreRepository) GetByID(ctx context.Context, id int64) (domain.Store, error) {
@@ -86,7 +89,10 @@ func (r *ProductRepository) List(ctx context.Context, limit, offset int) ([]doma
 		}
 		products = append(products, p)
 	}
-	return products, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read products: %w", err)
+	}
+	return products, nil
 }
 
 func (r *ProductRepository) GetByID(ctx context.Context, id int64) (domain.Product, error) {
@@ -117,7 +123,10 @@ func (r *ProductRepository) GetByIDs(ctx context.Context, ids []int64) (map[int6
 		}
 		out[p.ID] = p
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read products by ids: %w", err)
+	}
+	return out, nil
 }
 
 // --- stock ---
@@ -147,7 +156,10 @@ func (r *StockRepository) ListByStore(ctx context.Context, storeID int64) ([]dom
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read stock: %w", err)
+	}
+	return items, nil
 }
 
 func (r *StockRepository) GetQuantities(ctx context.Context, storeID int64, productIDs []int64) (map[int64]int, error) {
@@ -170,7 +182,10 @@ func (r *StockRepository) GetQuantities(ctx context.Context, storeID int64, prod
 		}
 		out[productID] = qty
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read stock quantities: %w", err)
+	}
+	return out, nil
 }
 
 // Decrease списывает остаток одним условным UPDATE: проверка и изменение

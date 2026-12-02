@@ -3,7 +3,7 @@ package memory
 import (
 	"cmp"
 	"context"
-	"fmt"
+	"errors"
 	"slices"
 	"time"
 
@@ -86,15 +86,21 @@ type StockRepository struct{ s *Storage }
 
 func NewStockRepository(s *Storage) *StockRepository { return &StockRepository{s: s} }
 
+// ListByStore повторяет SQL-запрос с JOIN products: остатки товаров,
+// которых нет в каталоге, не возвращаются; пустой результат — [] (не nil).
 func (r *StockRepository) ListByStore(_ context.Context, storeID int64) ([]domain.StockItem, error) {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
-	var out []domain.StockItem
-	for k, qty := range r.s.stock {
+	out := make([]domain.StockItem, 0)
+	for k, row := range r.s.stock {
 		if k.storeID != storeID {
 			continue
 		}
-		out = append(out, domain.StockItem{StoreID: storeID, Product: r.s.products[k.productID], Quantity: qty})
+		p, ok := r.s.products[k.productID]
+		if !ok {
+			continue
+		}
+		out = append(out, domain.StockItem{StoreID: storeID, Product: p, Quantity: row.quantity, UpdatedAt: row.updatedAt})
 	}
 	slices.SortFunc(out, func(a, b domain.StockItem) int { return cmp.Compare(a.Product.Name, b.Product.Name) })
 	return out, nil
@@ -105,8 +111,8 @@ func (r *StockRepository) GetQuantities(_ context.Context, storeID int64, produc
 	defer r.s.mu.Unlock()
 	out := make(map[int64]int, len(productIDs))
 	for _, id := range productIDs {
-		if qty, ok := r.s.stock[stockKey{storeID, id}]; ok {
-			out[id] = qty
+		if row, ok := r.s.stock[stockKey{storeID, id}]; ok {
+			out[id] = row.quantity
 		}
 	}
 	return out, nil
@@ -116,11 +122,11 @@ func (r *StockRepository) Decrease(_ context.Context, storeID, productID int64, 
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 	key := stockKey{storeID, productID}
-	available := r.s.stock[key]
-	if available < quantity {
-		return &domain.InsufficientStockError{ProductID: productID, Requested: quantity, Available: available}
+	row := r.s.stock[key]
+	if row.quantity < quantity {
+		return &domain.InsufficientStockError{ProductID: productID, Requested: quantity, Available: row.quantity}
 	}
-	r.s.stock[key] = available - quantity
+	r.s.stock[key] = stockRow{quantity: row.quantity - quantity, updatedAt: time.Now().UTC()}
 	return nil
 }
 
@@ -155,28 +161,32 @@ func (r *SaleRepository) GetByID(_ context.Context, storeID int64, saleID string
 	return cloneSale(sale), nil
 }
 
-// GetForUpdate в памяти не блокирует запись (см. ограничения пакета).
+// GetForUpdate в памяти не блокирует запись (см. ограничения пакета),
+// но, как и PostgreSQL-реализация, требует вызова внутри WithinTx.
 func (r *SaleRepository) GetForUpdate(ctx context.Context, storeID int64, saleID string) (domain.Sale, error) {
+	if !inTx(ctx) {
+		return domain.Sale{}, errors.New("GetForUpdate must be called within a transaction")
+	}
 	return r.GetByID(ctx, storeID, saleID)
 }
 
-func (r *SaleRepository) MarkPaid(_ context.Context, saleID string, paidAt time.Time) error {
-	return r.setStatus(saleID, domain.SaleStatusPaid, func(s *domain.Sale) { s.PaidAt = &paidAt })
+func (r *SaleRepository) MarkPaid(_ context.Context, storeID int64, saleID string, paidAt time.Time) error {
+	return r.setStatus(storeID, saleID, domain.SaleStatusPaid, func(s *domain.Sale) { s.PaidAt = &paidAt })
 }
 
-func (r *SaleRepository) MarkCancelled(_ context.Context, saleID string, cancelledAt time.Time) error {
-	return r.setStatus(saleID, domain.SaleStatusCancelled, func(s *domain.Sale) { s.CancelledAt = &cancelledAt })
+func (r *SaleRepository) MarkCancelled(_ context.Context, storeID int64, saleID string, cancelledAt time.Time) error {
+	return r.setStatus(storeID, saleID, domain.SaleStatusCancelled, func(s *domain.Sale) { s.CancelledAt = &cancelledAt })
 }
 
-func (r *SaleRepository) setStatus(saleID string, status domain.SaleStatus, apply func(*domain.Sale)) error {
+func (r *SaleRepository) setStatus(storeID int64, saleID string, status domain.SaleStatus, apply func(*domain.Sale)) error {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 	sale, ok := r.s.sales[saleID]
-	if !ok {
+	if !ok || sale.StoreID != storeID {
 		return domain.ErrSaleNotFound
 	}
-	if sale.Status != domain.SaleStatusPending {
-		return fmt.Errorf("sale %s is not pending (status %s)", saleID, sale.Status)
+	if err := sale.EnsurePending(); err != nil {
+		return err
 	}
 	sale.Status = status
 	apply(&sale)
@@ -204,10 +214,13 @@ func (r *PaymentRepository) Create(_ context.Context, p *domain.Payment) error {
 	return nil
 }
 
-func (r *PaymentRepository) ListBySaleID(_ context.Context, saleID string) ([]domain.Payment, error) {
+func (r *PaymentRepository) ListBySaleID(_ context.Context, storeID int64, saleID string) ([]domain.Payment, error) {
 	r.s.mu.Lock()
 	defer r.s.mu.Unlock()
 	out := make([]domain.Payment, 0)
+	if sale, ok := r.s.sales[saleID]; !ok || sale.StoreID != storeID {
+		return out, nil
+	}
 	for _, p := range r.s.payments {
 		if p.SaleID == saleID {
 			out = append(out, p)

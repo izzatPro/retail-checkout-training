@@ -283,10 +283,10 @@ type failingSales struct {
 	cancel context.CancelFunc
 }
 
-func (r failingSales) MarkPaid(ctx context.Context, saleID string, paidAt time.Time) error {
+func (r failingSales) MarkPaid(ctx context.Context, storeID int64, saleID string, paidAt time.Time) error {
 	if r.cancel != nil {
 		r.cancel()
-		return r.SaleRepository.MarkPaid(ctx, saleID, paidAt)
+		return r.SaleRepository.MarkPaid(ctx, storeID, saleID, paidAt)
 	}
 	return errInjected
 }

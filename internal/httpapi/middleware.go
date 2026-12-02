@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"time"
 )
@@ -43,14 +44,31 @@ func requestIDFrom(ctx context.Context) string {
 	return id
 }
 
+// statusRecorder запоминает код ответа и то, начат ли уже ответ.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+	}
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	// Write без WriteHeader неявно отправляет 200.
+	r.wroteHeader = true
+	return r.ResponseWriter.Write(b)
+}
+
+// Unwrap даёт http.ResponseController доступ к исходному ResponseWriter
+// (Flush, SetWriteDeadline и т.п.).
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 func accessLog(logger *slog.Logger) middleware {
@@ -73,22 +91,31 @@ func accessLog(logger *slog.Logger) middleware {
 func recoverPanic(logger *slog.Logger) middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			defer func() {
-				if v := recover(); v != nil {
-					if v == http.ErrAbortHandler {
-						panic(v)
-					}
-					logger.ErrorContext(r.Context(), "panic recovered",
-						slog.String("request_id", requestIDFrom(r.Context())),
-						slog.Any("panic", v),
-					)
-					writeJSON(w, http.StatusInternalServerError, errorResponse{Error: errorBody{
-						Code:    "internal_error",
-						Message: "internal server error",
-					}})
+				v := recover()
+				if v == nil {
+					return
 				}
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				logger.ErrorContext(r.Context(), "panic recovered",
+					slog.String("request_id", requestIDFrom(r.Context())),
+					slog.Any("panic", v),
+					slog.String("stack", string(debug.Stack())),
+				)
+				// Если ответ уже начат, код и заголовки не изменить. Обрываем
+				// соединение, чтобы клиент не принял обрезанный ответ за полный.
+				if rec.wroteHeader {
+					panic(http.ErrAbortHandler)
+				}
+				writeJSON(rec, http.StatusInternalServerError, errorResponse{Error: errorBody{
+					Code:    "internal_error",
+					Message: "internal server error",
+				}})
 			}()
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(rec, r)
 		})
 	}
 }

@@ -70,7 +70,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           httpapi.NewRouter(catalog, sales, logger),
+		Handler:           httpapi.NewRouter(catalog, sales, logger, httpapi.WithReadinessCheck(pool.Ping)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -91,6 +91,9 @@ func run() error {
 		return fmt.Errorf("http server: %w", err)
 	case <-ctx.Done():
 	}
+	// Возвращаем стандартную обработку сигналов: повторный Ctrl+C / SIGTERM
+	// завершит процесс сразу, не дожидаясь окончания graceful shutdown.
+	stop()
 
 	logger.Info("shutting down", slog.Duration("timeout", cfg.ShutdownTimeout))
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)

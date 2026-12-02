@@ -116,7 +116,11 @@ make seed
 | Основная БД | `checkout` |
 | БД для интеграционных тестов | `checkout_test` (создаётся init-скриптом) |
 
-Сбросить данные полностью: `make db-reset`.
+Сбросить данные полностью: `make db-reset`. Init-скрипт (`deploy/postgres/init`), который создаёт
+`checkout_test`, выполняется только при первой инициализации volume: если БД для тестов нет
+(volume создан до появления скрипта), выполните `make db-reset && make db-up`.
+
+Порты PostgreSQL и сервиса в `docker-compose.yml` открыты только на `127.0.0.1`.
 
 ### Конфигурация
 
@@ -128,12 +132,38 @@ make seed
 | `MIGRATE_ON_START` | `true` | применять миграции при старте |
 | `SHUTDOWN_TIMEOUT` | `10s` | время на graceful shutdown |
 
+Пул соединений и защитные таймауты задаются параметрами `DATABASE_URL`. Значения по умолчанию
+применяются, только если параметр в URL не указан:
+
+| Параметр URL | По умолчанию | Зачем |
+|---|---|---|
+| `pool_max_conns` | `10` | размер пула |
+| `pool_max_conn_idle_time` | `5m` | закрывать простаивающие соединения |
+| `statement_timeout` | `5s` | максимум на один SQL-запрос |
+| `lock_timeout` | `3s` | максимум ожидания блокировки строки (продажа, остаток): запрос не висит бесконечно |
+| `idle_in_transaction_session_timeout` | `30s` | БД закроет сессию с зависшей открытой транзакцией |
+
+Например: `postgres://...?sslmode=disable&pool_max_conns=20&lock_timeout=5s`.
+Запрос, не дождавшийся блокировки, получает `500 internal_error`; повторить его безопасно —
+изменения откатываются целиком.
+
+### Миграции
+
+Применяются при старте (`MIGRATE_ON_START=true`) или командой `make migrate`. Мигратор:
+
+- применяет каждый файл в отдельной транзакции и записывает версию и sha256 файла в `schema_migrations`;
+- отказывается работать, если уже применённый файл изменён или пропущена миграция с номером
+  меньше последней применённой;
+- ждёт блокировку таблицы для DDL не дольше 5 секунд: миграция откатывается, а не блокирует
+  трафик к таблице; запуск можно повторить;
+- ждёт другой экземпляр, применяющий миграции, не дольше 2 минут.
+
 ## Тесты
 
 ```bash
 make test               # unit-тесты (domain, service, httpapi) — без БД
 make db-up
-make test-integration   # интеграционные тесты против PostgreSQL (build tag integration)
+make test-integration   # интеграционные тесты против PostgreSQL: репозитории и мигратор (build tag integration)
 make check              # gofmt + go vet + unit-тесты — перед каждым коммитом
 ```
 
@@ -143,7 +173,8 @@ make check              # gofmt + go vet + unit-тесты — перед каж
 
 | Метод | Путь | Описание |
 |---|---|---|
-| GET | `/healthz` | проверка живости |
+| GET | `/healthz` | процесс жив (liveness), вне `/api/v1` |
+| GET | `/readyz` | готов принимать трафик (readiness): `200 {"status":"ok"}` или `503 {"status":"unavailable"}`, если недоступна БД; вне `/api/v1` |
 | GET | `/stores` | список магазинов |
 | GET | `/stores/{storeID}` | магазин |
 | GET | `/stores/{storeID}/stock` | остатки магазина |
@@ -266,6 +297,10 @@ curl -s -X POST localhost:8080/api/v1/stores/1/sales/$SALE_ID/payments \
   оплачена одним способом; при оплате несколькими способами и для неоплаченной продажи — `null`.
   Новым клиентам следует читать `payments`.
 
+**Признак оплаты — только `status`.** `payment: null` не означает, что продажа не оплачена:
+у продажи, оплаченной несколькими способами, `status` = `paid`, а `payment` = `null`.
+Клиенты, которые определяли оплату по `payment != null`, должны перейти на `status == "paid"`.
+
 ### Ошибки
 
 Единый формат:
@@ -276,12 +311,15 @@ curl -s -X POST localhost:8080/api/v1/stores/1/sales/$SALE_ID/payments \
 
 | HTTP | code | Когда |
 |---|---|---|
-| 400 | `validation_failed` | неверный формат запроса; `field` указывает поле |
+| 400 | `validation_failed` | неверный формат запроса; `field` указывает поле в формате API, например `items[0].quantity` или `body` |
 | 404 | `store_not_found`, `product_not_found`, `sale_not_found` | объект не найден (в т.ч. продажа другого магазина) |
 | 409 | `sale_already_paid`, `sale_cancelled`, `insufficient_stock` | конфликт состояния |
 | 409 | `idempotency_key_conflict` | `Idempotency-Key` уже использован с другим телом или для другой продажи |
 | 422 | `store_inactive`, `product_inactive`, `payment_amount_mismatch` | нарушено бизнес-правило |
 | 500 | `internal_error` | неожиданная ошибка (детали — только в логах по `X-Request-ID`) |
+
+`message` — человекочитаемое пояснение для логов и отладки. Клиентам следует опираться на `code`
+и `field`: текст `message` может уточняться без смены версии API.
 
 Больше примеров — в [`api/requests.http`](api/requests.http).
 

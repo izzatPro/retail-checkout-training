@@ -52,7 +52,7 @@ func (r *SaleRepository) GetByID(ctx context.Context, storeID int64, saleID stri
 }
 
 func (r *SaleRepository) GetForUpdate(ctx context.Context, storeID int64, saleID string) (domain.Sale, error) {
-	if _, ok := ctx.Value(txKey{}).(pgx.Tx); !ok {
+	if _, ok := txFrom(ctx); !ok {
 		return domain.Sale{}, errors.New("GetForUpdate must be called within a transaction")
 	}
 	return r.get(ctx, storeID, saleID, true)
@@ -110,30 +110,50 @@ func (r *SaleRepository) listItems(ctx context.Context, saleID string) ([]domain
 		}
 		items = append(items, it)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read sale items: %w", err)
+	}
+	return items, nil
 }
 
-func (r *SaleRepository) MarkPaid(ctx context.Context, saleID string, paidAt time.Time) error {
-	return r.transition(ctx, saleID, domain.SaleStatusPaid, "paid_at", paidAt)
+func (r *SaleRepository) MarkPaid(ctx context.Context, storeID int64, saleID string, paidAt time.Time) error {
+	return r.transition(ctx, storeID, saleID, domain.SaleStatusPaid, "paid_at", paidAt)
 }
 
-func (r *SaleRepository) MarkCancelled(ctx context.Context, saleID string, cancelledAt time.Time) error {
-	return r.transition(ctx, saleID, domain.SaleStatusCancelled, "cancelled_at", cancelledAt)
+func (r *SaleRepository) MarkCancelled(ctx context.Context, storeID int64, saleID string, cancelledAt time.Time) error {
+	return r.transition(ctx, storeID, saleID, domain.SaleStatusCancelled, "cancelled_at", cancelledAt)
 }
 
-// transition переводит продажу из pending в целевой статус.
+// transition переводит продажу магазина из pending в целевой статус.
 // column — только константы из этого файла, не пользовательский ввод.
-func (r *SaleRepository) transition(ctx context.Context, saleID string, to domain.SaleStatus, column string, at time.Time) error {
-	tag, err := r.db.q(ctx).Exec(ctx,
-		`UPDATE sales SET status = $2, `+column+` = $3 WHERE id = $1 AND status = 'pending'`,
-		saleID, string(to), at)
+//
+// Если строка не обновилась, причина уточняется отдельным запросом, чтобы
+// вернуть доменную ошибку: продажи нет в магазине или она уже не pending.
+func (r *SaleRepository) transition(ctx context.Context, storeID int64, saleID string, to domain.SaleStatus, column string, at time.Time) error {
+	q := r.db.q(ctx)
+	tag, err := q.Exec(ctx,
+		`UPDATE sales SET status = $3, `+column+` = $4 WHERE id = $1 AND store_id = $2 AND status = 'pending'`,
+		saleID, storeID, string(to), at)
 	if err != nil {
 		return fmt.Errorf("update sale status: %w", err)
 	}
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("sale %s is not pending, cannot move to %s", saleID, to)
+	if tag.RowsAffected() == 1 {
+		return nil
 	}
-	return nil
+
+	var status string
+	err = q.QueryRow(ctx, `SELECT status FROM sales WHERE id = $1 AND store_id = $2`, saleID, storeID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ErrSaleNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("read sale status: %w", err)
+	}
+	if err := (domain.Sale{ID: saleID, Status: domain.SaleStatus(status)}).EnsurePending(); err != nil {
+		return err
+	}
+	// Строка pending, но UPDATE её не изменил — так быть не должно.
+	return fmt.Errorf("sale %s: status update to %s affected %d rows", saleID, to, tag.RowsAffected())
 }
 
 // --- payments ---
@@ -161,12 +181,13 @@ func (r *PaymentRepository) Create(ctx context.Context, p *domain.Payment) error
 	return nil
 }
 
-func (r *PaymentRepository) ListBySaleID(ctx context.Context, saleID string) ([]domain.Payment, error) {
+func (r *PaymentRepository) ListBySaleID(ctx context.Context, storeID int64, saleID string) ([]domain.Payment, error) {
 	rows, err := r.db.q(ctx).Query(ctx, `
-		SELECT id::text, sale_id::text, part_no, method, amount_uzs, created_at
-		FROM payments
-		WHERE sale_id = $1
-		ORDER BY part_no, id`, saleID)
+		SELECT p.id::text, p.sale_id::text, p.part_no, p.method, p.amount_uzs, p.created_at
+		FROM payments p
+		JOIN sales s ON s.id = p.sale_id
+		WHERE p.sale_id = $1 AND s.store_id = $2
+		ORDER BY p.part_no, p.id`, saleID, storeID)
 	if err != nil {
 		return nil, fmt.Errorf("query payments for sale %s: %w", saleID, err)
 	}

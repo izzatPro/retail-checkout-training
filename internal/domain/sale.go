@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // SaleStatus — состояние продажи.
 //
@@ -52,21 +55,22 @@ type SaleItem struct {
 
 // CanBePaid проверяет, можно ли зарегистрировать оплату продажи.
 func (s Sale) CanBePaid() error {
-	switch s.Status {
-	case SaleStatusPending:
-		return nil
-	case SaleStatusPaid:
-		return ErrSaleAlreadyPaid
-	case SaleStatusCancelled:
-		return ErrSaleCancelled
-	default:
-		return NewValidationError("status", "unknown sale status "+string(s.Status))
-	}
+	return s.EnsurePending()
 }
 
 // CanBeCancelled проверяет, можно ли отменить продажу.
 // Отменить можно только неоплаченную продажу; возвраты — отдельный процесс (не реализован).
 func (s Sale) CanBeCancelled() error {
+	return s.EnsurePending()
+}
+
+// EnsurePending возвращает nil для продажи в статусе pending, а для
+// терминальных статусов — соответствующую sentinel-ошибку.
+//
+// Неизвестный статус — нарушение инварианта (испорченные данные или код,
+// который не знает нового статуса), а не ошибка клиента: возвращается
+// обычная ошибка, она станет ответом 500 и попадёт в лог.
+func (s Sale) EnsurePending() error {
 	switch s.Status {
 	case SaleStatusPending:
 		return nil
@@ -75,6 +79,17 @@ func (s Sale) CanBeCancelled() error {
 	case SaleStatusCancelled:
 		return ErrSaleCancelled
 	default:
-		return NewValidationError("status", "unknown sale status "+string(s.Status))
+		return fmt.Errorf("sale %s has unknown status %q", s.ID, s.Status)
 	}
+}
+
+// ValidateSaleRef проверяет ссылку на продажу из запроса: магазин и id продажи.
+func ValidateSaleRef(storeID int64, saleID string) error {
+	if storeID <= 0 {
+		return NewValidationError("store_id", "must be positive")
+	}
+	if saleID == "" {
+		return NewValidationError("sale_id", "is required")
+	}
+	return nil
 }

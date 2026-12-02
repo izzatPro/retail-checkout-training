@@ -16,6 +16,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"example.com/retail-checkout-service/internal/domain"
 )
@@ -25,12 +26,18 @@ type stockKey struct {
 	productID int64
 }
 
+// stockRow повторяет строку таблицы stock.
+type stockRow struct {
+	quantity  int
+	updatedAt time.Time
+}
+
 // Storage — общее in-memory хранилище для всех репозиториев.
 type Storage struct {
 	mu       sync.Mutex
 	stores   map[int64]domain.Store
 	products map[int64]domain.Product
-	stock    map[stockKey]int
+	stock    map[stockKey]stockRow
 	sales    map[string]domain.Sale
 	payments map[string]domain.Payment
 	// idempotency — ключи идемпотентности оплат (payment_idempotency_keys).
@@ -42,7 +49,7 @@ func NewStorage() *Storage {
 	return &Storage{
 		stores:      make(map[int64]domain.Store),
 		products:    make(map[int64]domain.Product),
-		stock:       make(map[stockKey]int),
+		stock:       make(map[stockKey]stockRow),
 		sales:       make(map[string]domain.Sale),
 		payments:    make(map[string]domain.Payment),
 		idempotency: make(map[string]domain.IdempotencyRecord),
@@ -66,13 +73,13 @@ func (s *Storage) AddProduct(p domain.Product) {
 func (s *Storage) SetStock(storeID, productID int64, qty int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stock[stockKey{storeID, productID}] = qty
+	s.stock[stockKey{storeID, productID}] = stockRow{quantity: qty, updatedAt: time.Now().UTC()}
 }
 
 func (s *Storage) StockOf(storeID, productID int64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stock[stockKey{storeID, productID}]
+	return s.stock[stockKey{storeID, productID}].quantity
 }
 
 // PaymentsOf возвращает все оплаты продажи (для проверок в тестах).
@@ -101,15 +108,29 @@ func (s *Storage) HasIdempotencyKey(key string) bool {
 type snapshot struct {
 	stores      map[int64]domain.Store
 	products    map[int64]domain.Product
-	stock       map[stockKey]int
+	stock       map[stockKey]stockRow
 	sales       map[string]domain.Sale
 	payments    map[string]domain.Payment
 	idempotency map[string]domain.IdempotencyRecord
 	itemSeq     int64
 }
 
-// WithinTx выполняет fn и при ошибке восстанавливает состояние хранилища.
-func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
+type txKey struct{}
+
+func inTx(ctx context.Context) bool {
+	_, ok := ctx.Value(txKey{}).(bool)
+	return ok
+}
+
+// WithinTx выполняет fn и, если fn вернула ошибку или запаниковала,
+// восстанавливает состояние хранилища (паника пробрасывается дальше).
+// Как и в PostgreSQL, вложенный вызов переиспользует внешнюю «транзакцию»:
+// откат внешней отменяет и изменения вложенной.
+func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) error) (err error) {
+	if inTx(ctx) {
+		return fn(ctx)
+	}
+
 	s.mu.Lock()
 	snap := snapshot{
 		stores:      maps.Clone(s.stores),
@@ -122,15 +143,26 @@ func (s *Storage) WithinTx(ctx context.Context, fn func(ctx context.Context) err
 	}
 	s.mu.Unlock()
 
-	if err := fn(ctx); err != nil {
-		s.mu.Lock()
-		s.stores, s.products, s.stock = snap.stores, snap.products, snap.stock
-		s.sales, s.payments, s.itemSeq = snap.sales, snap.payments, snap.itemSeq
-		s.idempotency = snap.idempotency
-		s.mu.Unlock()
+	committed := false
+	defer func() {
+		if !committed {
+			s.restore(snap)
+		}
+	}()
+
+	if err := fn(context.WithValue(ctx, txKey{}, true)); err != nil {
 		return err
 	}
+	committed = true
 	return nil
+}
+
+func (s *Storage) restore(snap snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stores, s.products, s.stock = snap.stores, snap.products, snap.stock
+	s.sales, s.payments, s.itemSeq = snap.sales, snap.payments, snap.itemSeq
+	s.idempotency = snap.idempotency
 }
 
 func newUUID() string {

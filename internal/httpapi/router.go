@@ -8,6 +8,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"example.com/retail-checkout-service/internal/domain"
 	"example.com/retail-checkout-service/internal/service"
@@ -35,17 +36,37 @@ type handler struct {
 	catalog CatalogService
 	sales   SaleService
 	logger  *slog.Logger
+	ready   func(ctx context.Context) error
 }
 
+// Option — необязательная настройка роутера.
+type Option func(*handler)
+
+// WithReadinessCheck задаёт проверку для GET /readyz, например pool.Ping:
+// под, у которого недоступна БД, не должен получать трафик.
+// Без неё /readyz отвечает так же, как /healthz.
+func WithReadinessCheck(check func(ctx context.Context) error) Option {
+	return func(h *handler) { h.ready = check }
+}
+
+// readinessTimeout ограничивает проверку готовности: зависшая БД
+// должна давать быстрый 503, а не таймаут пробы.
+const readinessTimeout = 2 * time.Second
+
 // NewRouter собирает все маршруты API и middleware.
-func NewRouter(catalog CatalogService, sales SaleService, logger *slog.Logger) http.Handler {
+func NewRouter(catalog CatalogService, sales SaleService, logger *slog.Logger, opts ...Option) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	h := &handler{catalog: catalog, sales: sales, logger: logger}
+	for _, opt := range opts {
+		opt(h)
+	}
 
 	mux := http.NewServeMux()
+	// /healthz — процесс жив (liveness); /readyz — готов принимать трафик (readiness).
 	mux.HandleFunc("GET /healthz", h.health)
+	mux.HandleFunc("GET /readyz", h.readiness)
 
 	mux.HandleFunc("GET /api/v1/stores", h.listStores)
 	mux.HandleFunc("GET /api/v1/stores/{storeID}", h.getStore)
@@ -68,5 +89,21 @@ func NewRouter(catalog CatalogService, sales SaleService, logger *slog.Logger) h
 }
 
 func (h *handler) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *handler) readiness(w http.ResponseWriter, r *http.Request) {
+	if h.ready != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
+		defer cancel()
+		if err := h.ready(ctx); err != nil {
+			h.logger.WarnContext(r.Context(), "readiness check failed",
+				slog.String("request_id", requestIDFrom(r.Context())),
+				slog.Any("error", err),
+			)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

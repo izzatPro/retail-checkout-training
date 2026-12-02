@@ -58,13 +58,14 @@ func run() error {
 
 	catalog := service.NewCatalogService(stores, products, stock)
 	sales := service.NewSaleService(service.SaleDeps{
-		Tx:       db,
-		Stores:   stores,
-		Products: products,
-		Stock:    stock,
-		Sales:    postgres.NewSaleRepository(db),
-		Payments: postgres.NewPaymentRepository(db),
-		Logger:   logger,
+		Tx:          db,
+		Stores:      stores,
+		Products:    products,
+		Stock:       stock,
+		Sales:       postgres.NewSaleRepository(db),
+		Payments:    postgres.NewPaymentRepository(db),
+		Idempotency: postgres.NewIdempotencyRepository(db),
+		Logger:      logger,
 	})
 
 	srv := &http.Server{

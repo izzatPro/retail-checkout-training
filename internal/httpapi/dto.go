@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"time"
 
 	"example.com/retail-checkout-service/internal/domain"
@@ -20,6 +21,17 @@ type createSaleItemRequest struct {
 }
 
 type payRequest struct {
+	Method    string `json:"method"`
+	AmountUZS int64  `json:"amount_uzs"`
+}
+
+// payPartsRequest — тело POST .../payments. Элементы декодируются по одному
+// (decodeJSONElement), чтобы ошибки формата указывали путь с индексом.
+type payPartsRequest struct {
+	Payments []json.RawMessage `json:"payments"`
+}
+
+type payPartRequest struct {
 	Method    string `json:"method"`
 	AmountUZS int64  `json:"amount_uzs"`
 }
@@ -85,10 +97,13 @@ type saleResponse struct {
 	DiscountUZS int64              `json:"discount_uzs"`
 	TotalUZS    int64              `json:"total_uzs"`
 	VATUZS      int64              `json:"vat_uzs"`
-	Payment     *paymentResponse   `json:"payment"`
-	CreatedAt   time.Time          `json:"created_at"`
-	PaidAt      *time.Time         `json:"paid_at,omitempty"`
-	CancelledAt *time.Time         `json:"cancelled_at,omitempty"`
+	// Payment — deprecated: заполнено, только если продажа оплачена одним способом.
+	Payment *paymentResponse `json:"payment"`
+	// Payments — все части оплаты в порядке запроса; [] для неоплаченной продажи.
+	Payments    []paymentResponse `json:"payments"`
+	CreatedAt   time.Time         `json:"created_at"`
+	PaidAt      *time.Time        `json:"paid_at,omitempty"`
+	CancelledAt *time.Time        `json:"cancelled_at,omitempty"`
 }
 
 type saleItemResponse struct {
@@ -135,14 +150,23 @@ func toSaleResponse(s domain.Sale) saleResponse {
 		CancelledAt: utcPtr(s.CancelledAt),
 	}
 	if s.Payment != nil {
-		resp.Payment = &paymentResponse{
-			ID:        s.Payment.ID,
-			Method:    string(s.Payment.Method),
-			AmountUZS: s.Payment.AmountUZS,
-			CreatedAt: s.Payment.CreatedAt.UTC(),
-		}
+		p := toPaymentResponse(*s.Payment)
+		resp.Payment = &p
+	}
+	resp.Payments = make([]paymentResponse, 0, len(s.Payments))
+	for _, p := range s.Payments {
+		resp.Payments = append(resp.Payments, toPaymentResponse(p))
 	}
 	return resp
+}
+
+func toPaymentResponse(p domain.Payment) paymentResponse {
+	return paymentResponse{
+		ID:        p.ID,
+		Method:    string(p.Method),
+		AmountUZS: p.AmountUZS,
+		CreatedAt: p.CreatedAt.UTC(),
+	}
 }
 
 func utcPtr(t *time.Time) *time.Time {

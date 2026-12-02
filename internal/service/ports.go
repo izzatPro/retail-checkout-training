@@ -55,9 +55,21 @@ type SaleRepository interface {
 }
 
 type PaymentRepository interface {
-	// Create сохраняет оплату и заполняет payment.ID.
-	// Если у продажи уже есть оплата, возвращает domain.ErrSaleAlreadyPaid.
+	// Create сохраняет одну часть оплаты и заполняет payment.ID.
+	// Если у продажи уже есть часть с тем же payment.PartNo, возвращает
+	// domain.ErrSaleAlreadyPaid (ограничение payments_sale_id_part_no_uniq).
 	Create(ctx context.Context, payment *domain.Payment) error
-	// GetBySaleID возвращает оплату продажи или (nil, nil), если её нет.
-	GetBySaleID(ctx context.Context, saleID string) (*domain.Payment, error)
+	// ListBySaleID возвращает все части оплаты продажи в порядке PartNo.
+	// Если оплат нет, возвращает пустой слайс (не nil).
+	ListBySaleID(ctx context.Context, saleID string) ([]domain.Payment, error)
+}
+
+type IdempotencyRepository interface {
+	// Get возвращает запись по ключу или (nil, nil), если ключа нет.
+	Get(ctx context.Context, key string) (*domain.IdempotencyRecord, error)
+	// Create сохраняет запись. Если ключ уже существует (в том числе
+	// вставлен конкурентной транзакцией), возвращает domain.ErrIdempotencyKeyConflict.
+	// Вызывать внутри Transactor.WithinTx вместе с оплатой, чтобы ключ
+	// сохранялся только для успешных попыток.
+	Create(ctx context.Context, rec *domain.IdempotencyRecord) error
 }

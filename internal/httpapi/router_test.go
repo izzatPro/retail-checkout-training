@@ -29,12 +29,13 @@ func newTestServer(t *testing.T) *httptest.Server {
 
 	catalog := service.NewCatalogService(memory.NewStoreRepository(st), memory.NewProductRepository(st), memory.NewStockRepository(st))
 	sales := service.NewSaleService(service.SaleDeps{
-		Tx:       st,
-		Stores:   memory.NewStoreRepository(st),
-		Products: memory.NewProductRepository(st),
-		Stock:    memory.NewStockRepository(st),
-		Sales:    memory.NewSaleRepository(st),
-		Payments: memory.NewPaymentRepository(st),
+		Tx:          st,
+		Stores:      memory.NewStoreRepository(st),
+		Products:    memory.NewProductRepository(st),
+		Stock:       memory.NewStockRepository(st),
+		Sales:       memory.NewSaleRepository(st),
+		Payments:    memory.NewPaymentRepository(st),
+		Idempotency: memory.NewIdempotencyRepository(st),
 	})
 
 	srv := httptest.NewServer(httpapi.NewRouter(catalog, sales, nil))

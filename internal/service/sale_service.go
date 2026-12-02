@@ -3,11 +3,14 @@ package service
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"example.com/retail-checkout-service/internal/domain"
 )
@@ -22,6 +25,7 @@ type SaleService struct {
 	stock    StockRepository
 	sales    SaleRepository
 	payments PaymentRepository
+	idem     IdempotencyRepository
 	logger   *slog.Logger
 	now      func() time.Time
 }
@@ -34,8 +38,10 @@ type SaleDeps struct {
 	Stock    StockRepository
 	Sales    SaleRepository
 	Payments PaymentRepository
-	Logger   *slog.Logger
-	Clock    func() time.Time
+	// Idempotency нужен для PayParts (ключи Idempotency-Key).
+	Idempotency IdempotencyRepository
+	Logger      *slog.Logger
+	Clock       func() time.Time
 }
 
 func NewSaleService(d SaleDeps) *SaleService {
@@ -46,6 +52,7 @@ func NewSaleService(d SaleDeps) *SaleService {
 		stock:    d.Stock,
 		sales:    d.Sales,
 		payments: d.Payments,
+		idem:     d.Idempotency,
 		logger:   d.Logger,
 		now:      d.Clock,
 	}
@@ -199,7 +206,7 @@ func (s *SaleService) Create(ctx context.Context, in CreateSaleInput) (domain.Sa
 	return sale, nil
 }
 
-// Get возвращает продажу магазина вместе со строками и оплатой.
+// Get возвращает продажу магазина вместе со строками и всеми частями оплаты.
 func (s *SaleService) Get(ctx context.Context, storeID int64, saleID string) (domain.Sale, error) {
 	if storeID <= 0 {
 		return domain.Sale{}, domain.NewValidationError("store_id", "must be positive")
@@ -211,11 +218,16 @@ func (s *SaleService) Get(ctx context.Context, storeID int64, saleID string) (do
 	if err != nil {
 		return domain.Sale{}, err
 	}
-	payment, err := s.payments.GetBySaleID(ctx, sale.ID)
+	payments, err := s.payments.ListBySaleID(ctx, sale.ID)
 	if err != nil {
-		return domain.Sale{}, fmt.Errorf("load payment: %w", err)
+		return domain.Sale{}, fmt.Errorf("load payments: %w", err)
 	}
-	sale.Payment = payment
+	sale.Payments = payments
+	// Deprecated-поле Payment заполняется, только если оплата состоит из одной части.
+	if len(payments) == 1 {
+		p := payments[0]
+		sale.Payment = &p
+	}
 	return sale, nil
 }
 
@@ -248,9 +260,8 @@ func (in PayInput) validate() error {
 // В одной транзакции:
 //  1. блокирует продажу (SELECT ... FOR UPDATE), чтобы параллельные оплаты
 //     одной продажи выполнялись последовательно;
-//  2. проверяет статус и сумму;
-//  3. списывает остатки (в порядке product_id — защита от взаимоблокировок);
-//  4. сохраняет оплату и переводит продажу в статус paid.
+//  2. проверяет статус и сумму, списывает остатки, сохраняет оплату
+//     и переводит продажу в статус paid (см. settle).
 //
 // Любая ошибка откатывает все изменения.
 func (s *SaleService) Pay(ctx context.Context, in PayInput) (domain.Sale, error) {
@@ -263,36 +274,7 @@ func (s *SaleService) Pay(ctx context.Context, in PayInput) (domain.Sale, error)
 		if err != nil {
 			return err
 		}
-		if err := sale.CanBePaid(); err != nil {
-			return err
-		}
-		if in.AmountUZS != sale.TotalUZS {
-			return fmt.Errorf("%w: expected %d UZS, got %d UZS",
-				domain.ErrPaymentAmountMismatch, sale.TotalUZS, in.AmountUZS)
-		}
-
-		items := slices.Clone(sale.Items)
-		slices.SortFunc(items, func(a, b domain.SaleItem) int { return cmp.Compare(a.ProductID, b.ProductID) })
-		for _, it := range items {
-			if err := s.stock.Decrease(ctx, sale.StoreID, it.ProductID, it.Quantity); err != nil {
-				return fmt.Errorf("decrease stock: %w", err)
-			}
-		}
-
-		now := s.now()
-		payment := domain.Payment{
-			SaleID:    sale.ID,
-			Method:    in.Method,
-			AmountUZS: in.AmountUZS,
-			CreatedAt: now,
-		}
-		if err := s.payments.Create(ctx, &payment); err != nil {
-			return fmt.Errorf("create payment: %w", err)
-		}
-		if err := s.sales.MarkPaid(ctx, sale.ID, now); err != nil {
-			return fmt.Errorf("mark sale paid: %w", err)
-		}
-		return nil
+		return s.settle(ctx, sale, []domain.Payment{{Method: in.Method, AmountUZS: in.AmountUZS}})
 	})
 	if err != nil {
 		return domain.Sale{}, err
@@ -305,6 +287,192 @@ func (s *SaleService) Pay(ctx context.Context, in PayInput) (domain.Sale, error)
 		slog.Int64("amount_uzs", in.AmountUZS),
 	)
 	return s.Get(ctx, in.StoreID, in.SaleID)
+}
+
+// PaymentPartInput — одна часть оплаты: способ и сумма.
+type PaymentPartInput struct {
+	Method    domain.PaymentMethod
+	AmountUZS int64
+}
+
+// PayPartsInput — регистрация оплаты продажи, состоящей из одной или
+// нескольких частей (например, наличные + карта), с ключом идемпотентности.
+type PayPartsInput struct {
+	StoreID        int64
+	SaleID         string
+	IdempotencyKey string
+	Parts          []PaymentPartInput
+}
+
+func (in PayPartsInput) validate() error {
+	if in.StoreID <= 0 {
+		return domain.NewValidationError("store_id", "must be positive")
+	}
+	if in.SaleID == "" {
+		return domain.NewValidationError("sale_id", "is required")
+	}
+	if in.IdempotencyKey == "" {
+		return domain.NewValidationError("Idempotency-Key", "header is required")
+	}
+	if n := utf8.RuneCountInString(in.IdempotencyKey); n < domain.MinIdempotencyKeyLength || n > domain.MaxIdempotencyKeyLength {
+		return domain.NewValidationError("Idempotency-Key", fmt.Sprintf("must be between %d and %d characters",
+			domain.MinIdempotencyKeyLength, domain.MaxIdempotencyKeyLength))
+	}
+	if len(in.Parts) == 0 || len(in.Parts) > domain.MaxPaymentParts {
+		return domain.NewValidationError("payments", fmt.Sprintf("must contain from 1 to %d parts", domain.MaxPaymentParts))
+	}
+	seen := make(map[domain.PaymentMethod]struct{}, len(in.Parts))
+	for i, p := range in.Parts {
+		if !p.Method.Valid() {
+			return domain.NewValidationError(fmt.Sprintf("payments[%d].method", i), "must be one of: cash, card")
+		}
+		if _, dup := seen[p.Method]; dup {
+			return domain.NewValidationError(fmt.Sprintf("payments[%d].method", i), "each payment method may be used only once")
+		}
+		seen[p.Method] = struct{}{}
+		if p.AmountUZS <= 0 {
+			return domain.NewValidationError(fmt.Sprintf("payments[%d].amount_uzs", i), "must be positive")
+		}
+	}
+	return nil
+}
+
+// requestHash — отпечаток «того же самого запроса» для идемпотентности:
+// sha256 канонического представления частей в порядке запроса.
+// Форматирование JSON на него не влияет, порядок частей — влияет.
+func (in PayPartsInput) requestHash() []byte {
+	h := sha256.New()
+	for _, p := range in.Parts {
+		fmt.Fprintf(h, "%s:%d\n", p.Method, p.AmountUZS)
+	}
+	return h.Sum(nil)
+}
+
+// PayParts регистрирует оплату продажи одной или несколькими частями
+// (смешанная оплата) и завершает продажу.
+//
+// В одной транзакции:
+//  1. блокирует продажу (SELECT ... FOR UPDATE) — оплаты одной продажи,
+//     в том числе через Pay, выполняются последовательно;
+//  2. если ключ идемпотентности уже сохранён: тот же магазин, продажа и тело —
+//     повтор, возвращается текущее состояние продажи без изменений;
+//     иначе — domain.ErrIdempotencyKeyConflict;
+//  3. сохраняет ключ (конкурентная транзакция с тем же ключом ждёт здесь);
+//  4. проверяет статус и сумму, списывает остатки, сохраняет все части
+//     и переводит продажу в paid (см. settle).
+//
+// Любая ошибка откатывает все изменения, включая ключ: неудачная попытка
+// не резервирует ключ, и исправленный повтор обрабатывается как новый запрос.
+func (s *SaleService) PayParts(ctx context.Context, in PayPartsInput) (domain.Sale, error) {
+	if err := in.validate(); err != nil {
+		return domain.Sale{}, err
+	}
+	hash := in.requestHash()
+
+	replayed := false
+	err := s.tx.WithinTx(ctx, func(ctx context.Context) error {
+		sale, err := s.sales.GetForUpdate(ctx, in.StoreID, in.SaleID)
+		if err != nil {
+			return err
+		}
+
+		// Ключ проверяется до статуса продажи: повтор успешного запроса
+		// должен получить тот же результат, а не sale_already_paid.
+		rec, err := s.idem.Get(ctx, in.IdempotencyKey)
+		if err != nil {
+			return fmt.Errorf("load idempotency key: %w", err)
+		}
+		if rec != nil {
+			if !rec.Matches(sale.StoreID, sale.ID, hash) {
+				return errIdempotencyKeyReused
+			}
+			replayed = true
+			return nil
+		}
+
+		err = s.idem.Create(ctx, &domain.IdempotencyRecord{
+			Key:         in.IdempotencyKey,
+			StoreID:     sale.StoreID,
+			SaleID:      sale.ID,
+			RequestHash: hash,
+			CreatedAt:   s.now(),
+		})
+		if errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+			return errIdempotencyKeyReused
+		}
+		if err != nil {
+			return fmt.Errorf("save idempotency key: %w", err)
+		}
+
+		parts := make([]domain.Payment, 0, len(in.Parts))
+		for _, p := range in.Parts {
+			parts = append(parts, domain.Payment{Method: p.Method, AmountUZS: p.AmountUZS})
+		}
+		return s.settle(ctx, sale, parts)
+	})
+	if err != nil {
+		return domain.Sale{}, err
+	}
+
+	if replayed {
+		s.logger.InfoContext(ctx, "sale payment replayed",
+			slog.String("sale_id", in.SaleID),
+			slog.Int64("store_id", in.StoreID),
+		)
+	} else {
+		methods := make([]string, 0, len(in.Parts))
+		for _, p := range in.Parts {
+			methods = append(methods, string(p.Method))
+		}
+		s.logger.InfoContext(ctx, "sale paid",
+			slog.String("sale_id", in.SaleID),
+			slog.Int64("store_id", in.StoreID),
+			slog.Int("parts", len(in.Parts)),
+			slog.String("methods", strings.Join(methods, ",")),
+		)
+	}
+	return s.Get(ctx, in.StoreID, in.SaleID)
+}
+
+var errIdempotencyKeyReused = fmt.Errorf("%w: Idempotency-Key was already used for a different request",
+	domain.ErrIdempotencyKeyConflict)
+
+// settle — общий шаг оплаты для Pay и PayParts. Вызывается только внутри
+// Transactor.WithinTx, когда продажа уже заблокирована через GetForUpdate.
+//
+// Проверяет статус и точное совпадение суммы частей с итогом, списывает
+// остатки (в порядке product_id — защита от взаимоблокировок), сохраняет
+// части оплаты в порядке parts и переводит продажу в статус paid.
+func (s *SaleService) settle(ctx context.Context, sale domain.Sale, parts []domain.Payment) error {
+	if err := sale.CanBePaid(); err != nil {
+		return err
+	}
+	if err := domain.CheckPaidAmount(sale.TotalUZS, parts); err != nil {
+		return err
+	}
+
+	items := slices.Clone(sale.Items)
+	slices.SortFunc(items, func(a, b domain.SaleItem) int { return cmp.Compare(a.ProductID, b.ProductID) })
+	for _, it := range items {
+		if err := s.stock.Decrease(ctx, sale.StoreID, it.ProductID, it.Quantity); err != nil {
+			return fmt.Errorf("decrease stock: %w", err)
+		}
+	}
+
+	now := s.now()
+	for i := range parts {
+		p := &parts[i]
+		p.SaleID = sale.ID
+		p.PartNo = i
+		p.CreatedAt = now
+		if err := s.payments.Create(ctx, p); err != nil {
+			return fmt.Errorf("create payment: %w", err)
+		}
+	}
+	if err := s.sales.MarkPaid(ctx, sale.ID, now); err != nil {
+		return fmt.Errorf("mark sale paid: %w", err)
+	}
+	return nil
 }
 
 // Cancel отменяет неоплаченную продажу. Остатки не меняются, т.к. до оплаты

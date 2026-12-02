@@ -27,6 +27,7 @@ type SaleService interface {
 	Create(ctx context.Context, in service.CreateSaleInput) (domain.Sale, error)
 	Get(ctx context.Context, storeID int64, saleID string) (domain.Sale, error)
 	Pay(ctx context.Context, in service.PayInput) (domain.Sale, error)
+	PayParts(ctx context.Context, in service.PayPartsInput) (domain.Sale, error)
 	Cancel(ctx context.Context, storeID int64, saleID string) (domain.Sale, error)
 }
 
@@ -56,6 +57,7 @@ func NewRouter(catalog CatalogService, sales SaleService, logger *slog.Logger) h
 	mux.HandleFunc("POST /api/v1/stores/{storeID}/sales", h.createSale)
 	mux.HandleFunc("GET /api/v1/stores/{storeID}/sales/{saleID}", h.getSale)
 	mux.HandleFunc("POST /api/v1/stores/{storeID}/sales/{saleID}/payment", h.paySale)
+	mux.HandleFunc("POST /api/v1/stores/{storeID}/sales/{saleID}/payments", h.payParts)
 	mux.HandleFunc("POST /api/v1/stores/{storeID}/sales/{saleID}/cancel", h.cancelSale)
 
 	return chain(mux,

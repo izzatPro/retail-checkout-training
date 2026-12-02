@@ -50,13 +50,14 @@ func newFixture(t *testing.T) fixture {
 	st.SetStock(storeYunusabad, productSneakers, 1)
 
 	svc := service.NewSaleService(service.SaleDeps{
-		Tx:       st,
-		Stores:   memory.NewStoreRepository(st),
-		Products: memory.NewProductRepository(st),
-		Stock:    memory.NewStockRepository(st),
-		Sales:    memory.NewSaleRepository(st),
-		Payments: memory.NewPaymentRepository(st),
-		Clock:    func() time.Time { return fixedNow },
+		Tx:          st,
+		Stores:      memory.NewStoreRepository(st),
+		Products:    memory.NewProductRepository(st),
+		Stock:       memory.NewStockRepository(st),
+		Sales:       memory.NewSaleRepository(st),
+		Payments:    memory.NewPaymentRepository(st),
+		Idempotency: memory.NewIdempotencyRepository(st),
+		Clock:       func() time.Time { return fixedNow },
 	})
 	return fixture{svc: svc, st: st}
 }

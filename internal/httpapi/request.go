@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,26 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return domain.NewValidationError("body", "must contain a single JSON object")
+	}
+	return nil
+}
+
+// decodeJSONElement строго декодирует один элемент массива из уже прочитанного
+// тела запроса. Ошибки получают путь к полю с индексом элемента, например
+// "payments[1].amount_uzs" (encoding/json индекс массива в путь не включает).
+func decodeJSONElement(raw json.RawMessage, dst any, path string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		ve, ok := errors.AsType[*domain.ValidationError](describeJSONError(err))
+		if !ok {
+			return domain.NewValidationError(path, err.Error())
+		}
+		field := path
+		if ve.Field != "" && ve.Field != "body" {
+			field = path + "." + ve.Field
+		}
+		return domain.NewValidationError(field, ve.Message)
 	}
 	return nil
 }

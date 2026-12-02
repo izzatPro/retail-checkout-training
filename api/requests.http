@@ -5,8 +5,11 @@
 @baseUrl = http://localhost:8080
 @storeId = 1
 
-### Health check
+### Health check (liveness)
 GET {{baseUrl}}/healthz
+
+### Readiness: 200, если БД доступна, иначе 503
+GET {{baseUrl}}/readyz
 
 ### Список магазинов
 GET {{baseUrl}}/api/v1/stores
@@ -193,8 +196,23 @@ Idempotency-Key: 1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b
   ]
 }
 
-### Отменить неоплаченную продажу
-POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{createSale.response.body.id}}/cancel
+### Создать продажу для отмены
+# @name saleToCancel
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales
+Content-Type: application/json
+
+{
+  "cashier_id": "cashier-07",
+  "items": [
+    { "product_id": 3, "quantity": 1 }
+  ]
+}
+
+### Отменить неоплаченную продажу -> 200, status=cancelled
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{saleToCancel.response.body.id}}/cancel
+
+### Отменить уже отменённую продажу -> 409 sale_cancelled
+POST {{baseUrl}}/api/v1/stores/{{storeId}}/sales/{{saleToCancel.response.body.id}}/cancel
 
 ### Продажа в закрытом магазине -> 422 store_inactive
 POST {{baseUrl}}/api/v1/stores/4/sales
